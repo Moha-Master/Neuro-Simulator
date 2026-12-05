@@ -1,5 +1,43 @@
 <template>
   <v-container>
+    <!-- 完成设置后的快速上手卡：初始化完成后 module_run 可用 -->
+    <v-card class="mb-4" variant="tonal" color="primary">
+      <v-card-title class="text-h6 d-flex align-center">
+        <v-icon class="mr-2">mdi-rocket-launch-outline</v-icon>
+        Quick start
+      </v-card-title>
+      <v-card-text class="pt-0">
+        <div class="text-body-2 mb-2">
+          OBS 浏览器源地址：<code>{{ obsUrl }}</code>
+        </div>
+        <div class="d-flex flex-wrap ga-2">
+          <v-btn
+            size="small"
+            color="success"
+            variant="flat"
+            prepend-icon="mdi-play"
+            :loading="busy['neuro_sama']"
+            @click="act('neuro_sama', 'run')"
+          >
+            启动 neuro_sama
+          </v-btn>
+          <v-btn
+            size="small"
+            color="success"
+            variant="flat"
+            prepend-icon="mdi-play"
+            :loading="busy['stream']"
+            @click="act('stream', 'run')"
+          >
+            启动 stream
+          </v-btn>
+          <v-btn size="small" variant="text" prepend-icon="mdi-content-copy" @click="copyObsUrl">
+            复制 OBS 地址
+          </v-btn>
+        </div>
+      </v-card-text>
+    </v-card>
+
     <v-card>
       <v-card-title class="text-h5">
         <v-icon icon="mdi-home" class="mr-2"></v-icon>
@@ -158,6 +196,17 @@ const error = ref('')
 const moduleList = computed(() =>
   Object.entries(moduleMap.value).map(([name, m]) => ({ name, ...m }))
 )
+
+/** OBS 浏览器源固定指向 vedal 的合成器页面（见 AGENTS「单一入口部署」）。 */
+const obsUrl = `${window.location.origin}/ui/stream/`
+
+async function copyObsUrl() {
+  try {
+    await navigator.clipboard.writeText(obsUrl)
+  } catch {
+    /* 非 https / 权限拒绝：地址仍显示在卡片里，可手动复制 */
+  }
+}
 
 const loadModules = async (silent = false) => {
   if (!silent) loading.value = true

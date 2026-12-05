@@ -19,14 +19,49 @@ export const useConnectionStore = defineStore('connection', {
     error: '',
     /** vedal 已启用 auth_key：任一 API 返回 401 时置真，App.vue 弹出登录遮罩。 */
     authRequired: false,
+    /** vedal 处于首次运行初始化（config 无 auth_key）：App 启动先跳 /setup。 */
+    setupNeeded: false,
+    /** 安装密钥状态：active / expired（仅 INIT 模式有值）。 */
+    setupKeyState: null as 'active' | 'expired' | null,
+    /** 已完成一次 /public/setup_state 探测。 */
+    setupChecked: false,
+    /** 当前在 setup 路由：抑制 401 登录遮罩、跳过健康轮询。 */
+    inSetup: false,
   }),
 
   actions: {
+    /**
+     * 启动判定：先匿名读 /public/setup_state。
+     * 网络错误按"已初始化"处理（维持旧行为，避免后端短暂不可达时把人锁进向导）。
+     */
+    async fetchSetupState(): Promise<'needed' | 'done'> {
+      try {
+        const resp = await fetch('/public/setup_state', {
+          headers: { Accept: 'application/json' },
+        })
+        if (!resp.ok) return 'done'
+        const data = await resp.json()
+        this.setupChecked = true
+        if (data?.initialized === false) {
+          this.setupNeeded = true
+          this.setupKeyState = data.key === 'expired' ? 'expired' : 'active'
+          return 'needed'
+        }
+        this.setupNeeded = false
+        this.setupKeyState = null
+        return 'done'
+      } catch {
+        return 'done'
+      }
+    },
+
     async checkHealth() {
+      // setup 向导期间不轮询管理面（INIT 模式下 /health 恒 401，会误触遮罩）。
+      if (this.inSetup) return
       try {
         const resp = await fetch('/health', { headers: { Accept: 'application/json' } })
         if (resp.status === 401) {
-          this.authRequired = true
+          if (!this.inSetup) this.authRequired = true
           throw new Error('HTTP 401')
         }
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
@@ -82,8 +117,12 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
   }
   if (!resp.ok) {
     // 单 key 认证：任意受保护端点返回 401 → 置全局标志，App.vue 弹登录遮罩。
+    // setup 向导/安装密钥端点的 401 是"密钥不对"，不是"需要登录"，不能抢遮罩。
     if (resp.status === 401) {
-      useConnectionStore(pinia).authRequired = true
+      const store = useConnectionStore(pinia)
+      if (!store.inSetup && !path.startsWith('/setup/')) {
+        store.authRequired = true
+      }
     }
     const detail =
       data && typeof data === 'object' && 'detail' in data

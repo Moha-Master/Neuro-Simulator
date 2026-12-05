@@ -5,23 +5,36 @@
 - POST /logout                    清除会话 cookie（受保护：需已认证）
 - GET  /public/modules_status     匿名模块存活针眼：只有 name -> bool（无 url/pid/error）
 - GET  /public/stream_view        匿名观看页针眼：只投影 live/标题/观众数等消费字段
+- GET  /public/setup_state        匿名启动判定针眼：{initialized, key: active|expired}（永不回显 key 值）
 - GET  /health                    健康检查（**锁内**：payload 含各模块 url，属侦察面）
 - GET  /manage/state              各模块状态机投影的全景聚合（并发扇出，原样透传）
 - GET  /manage/config             取 config.json 结构化内容 + 服务反查表
 - PUT  /manage/config             提交结构化 config -> 悬空引用清理 -> 校验 -> 写盘 -> 按变动 schema 热重载
 - POST /manage/config/reload-all  向所有模块和 vedal 自身执行 reload
 - POST /manage/tts/test           azure TTS 凭据自检（固定话术合成一句，不读不写配置）
+- POST /manage/llm-test           OpenAI 风格 LLM 连通性自检（max_tokens=1，不读不写配置）
 - GET  /manage/modules            各模块状态（url/可达性/PID/是否由 vedal 托管）
 - POST /manage/module_run/<module_name>    以子进程方式启动模块（python -m neuro_simulator.<module>.main --dir <workdir>）
 - POST /manage/module_stop/<module_name>   停止模块（托管进程直接发信号；外部实例经 <workdir>/<module>.pid 定位）
 - POST /manage/module_restart/<module_name> 重启
 - GET  /manage/vedal/logs[/events]     vedal 自己的内存日志（活体；形状与其它模块经代理的一致）
 - GET  /manage/logs/<module>           读某模块磁盘日志的尾部（死档；进程不在了也能读）
-- /manage/<module>/<path...>      代理到目标模块的 /<path...>（完整路径转发；
+- POST /setup/verify              安装密钥验证/心跳（同 IP 续期；不同 IP 接管；错 key 按 IP 限流）
+- GET  /setup/config              设置向导读取全量配置（需有效 setup 会话；payload 同 /manage/config）
+- POST /setup/tts-test            设置向导内的 TTS 试听（会话自校验后转调 /manage/tts/test 的实现）
+- POST /setup/llm-test            设置向导内的 LLM 连通性测试（会话自校验后转调 /manage/llm-test 的实现）
+- POST /setup/commit              一次性原子提交向导配置 -> 写盘 -> 销毁安装密钥 -> vedal reload
+- /manage/<module>/<path...>      代理到目标模块的 <path...>（完整路径转发；
                                     模块名 = config.json 中的 schema 名；
                                     模块 URL = external_url 或 http://{host}:{port}；
                                     响应为 text/event-stream 时逐块流式透传，
                                     其余照旧缓冲后整体返回）
+
+**首次运行初始化（setup wizard）**：config 中**没有** `vedal.auth_key` 键时进入
+INIT 模式——管理面（含 /login）对所有人 401，只有 `/setup/*` 与
+`/public/setup_state` 放行；lifespan 生成一次性安装密钥打印到控制台。`/setup/*`
+由中间件整体放行到路由层自校验，避免在受保护端点上开第二套鉴权分支。
+`--skip-init-gate` / `--auth-key` 是**启动门护栏，不是安全边界**（见 AGENTS.md）。
 
 各模块是独立进程（各自一个 uvicorn + 独立可执行入口）；模块启动时写
 <workdir>/<module>.pid（见 pidfile.py），因此 vedal 能管理任何入口启动的
@@ -46,10 +59,11 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -59,9 +73,15 @@ from starlette.staticfiles import StaticFiles
 
 from .. import log_kit, pidfile
 from ..config import (
+    AUTH_MODE_UNINITIALIZED,
     CONFIG_FILENAME,
     SERVER_SCHEMA,
+    effective_auth_key,
+    effective_auth_mode,
     get_config,
+    init_gate_blocks,
+    runtime_auth_key,
+    runtime_skip_init_gate,
     service_usage,
     sweep_dangling_refs,
     validate_config,
@@ -199,9 +219,18 @@ async def _run_module(module_name: str) -> dict[str, Any]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     # **不再重定向子进程 stdout**：日志由进程自己 tee（log_kit），vedal 再指一次就是
     # 每行双写。子进程继承 vedal 的 stdout，操作者终端照样看得见它的输出。
-    proc = subprocess.Popen(
-        [sys.executable, "-m", f"neuro_simulator.{module_name}.main", "--dir", str(cfg.WORKDIR)],
-    )
+    command = [
+        sys.executable,
+        "-m",
+        f"neuro_simulator.{module_name}.main",
+        "--dir",
+        str(cfg.WORKDIR),
+    ]
+    # vedal 自己带 --auth-key / --skip-init-gate 时，子进程统一降级转发
+    # --skip-init-gate：子进程不消费 key 值，只需要知道"启动门已由 vedal 旁路"。
+    if runtime_auth_key() or runtime_skip_init_gate():
+        command.append("--skip-init-gate")
+    proc = subprocess.Popen(command)
     _managed[module_name] = _ManagedModule(proc=proc, log_path=log_path)
     print(f"[vedal] module {module_name} started (pid={proc.pid}, log={log_path})", flush=True)
 
@@ -258,15 +287,310 @@ _MODULE_STATUS_PATHS = {
 
 # ---------- 单 key 认证（vedal 是唯一信任边界） ----------
 #
-# 一把钥匙装在 vedal：config `vedal.auth_key`（默认 ""）。空串 = 鉴权整体关闭，
-# 行为与旧版逐字一致；非空 = 启用。key 是不透明字符串，比较一律
-# secrets.compare_digest（避免时序侧信道）。
+# 一把钥匙装在 vedal：config `vedal.auth_key`。三态见 config.py：
+# 键缺失 = 未初始化（setup 向导） / "" = 显式关闭 / 非空 = 启用。
+# key 是不透明字符串，比较一律 secrets.compare_digest（避免时序侧信道）。
 
 AUTH_COOKIE = "ns_auth"
 AUTH_COOKIE_MAX_AGE = 30 * 24 * 3600  # 30 天；浏览器会话 cookie 的上限
 LOGIN_RATE_LIMIT = 10  # 每 IP 每窗口允许的失败次数
 LOGIN_RATE_WINDOW_S = 60.0  # 令牌桶窗口：10 次 / 60s
 _LOGIN_RATE_PER_S = LOGIN_RATE_LIMIT / LOGIN_RATE_WINDOW_S
+
+# ---------- 首次运行初始化：一次性安装密钥 ----------
+#
+# 纯滑动窗口，无绝对寿命上限：每次有效 verify（首次认领 / 心跳）把到期时刻推到
+# now + TTL；心跳只要持续，key 永久有效。停跳 TTL 后销毁且**不自动再生**，
+# 唯一恢复 = 重启 vedal（重新生成打印）或 `--skip-init-gate`。
+# 状态全部在内存：进程重启 = 新一轮安装（旧 key 永不复活）。
+SETUP_KEY_TTL_S = 10 * 60.0
+SETUP_TAKEOVER_DETAIL = "有另一个用户正在进行设置，如果不是你的操作，请立即结束进程并检查设备网络安全"
+SETUP_EXPIRED_DETAIL = "设置已作废，请重启 vedal 获取新安装密钥"
+SETUP_GONE_DETAIL = "vedal 已完成初始化，设置向导不可用"
+
+
+@dataclass
+class _SetupState:
+    key: Optional[str] = None
+    expires_at: float = 0.0
+    holder_ip: Optional[str] = None
+    # 被接管过的 IP：它们下一次带正确 key 也收到 410，而不是把 holder 抢回来
+    # （否则两个浏览器会无限互相接管，谁都看不到"另一个用户"的警示）。
+    displaced: set[str] = field(default_factory=set)
+
+
+_setup = _SetupState()
+
+
+def _setup_now() -> float:
+    """安装密钥时钟（monotonic；测试 monkeypatch 这个函数而不是 sleep）。"""
+    return time.monotonic()
+
+
+def _reset_setup_state() -> None:
+    """清空初始化状态（测试用）。"""
+    _setup.key = None
+    _setup.expires_at = 0.0
+    _setup.holder_ip = None
+    _setup.displaced = set()
+
+
+def _generate_setup_key() -> str:
+    """生成并打印一次性安装密钥（仅 INIT 模式调用）。"""
+    key = secrets.token_hex(16)
+    _setup.key = key
+    _setup.expires_at = _setup_now() + SETUP_KEY_TTL_S
+    _setup.holder_ip = None
+    _setup.displaced = set()
+    print(
+        f"[vedal] 设置密钥: {key}（10 分钟内未验证即作废；作废后需重启 vedal 重新生成）",
+        flush=True,
+    )
+    return key
+
+
+def _destroy_setup_key() -> None:
+    """销毁安装密钥与持有记录（到期 / commit 成功后）。"""
+    _setup.key = None
+    _setup.expires_at = 0.0
+    _setup.holder_ip = None
+    _setup.displaced = set()
+
+
+def _setup_key_active() -> bool:
+    """安装密钥是否仍有效；到期即销毁（不自动再生）。"""
+    if _setup.key is None:
+        return False
+    if _setup_now() >= _setup.expires_at:
+        _destroy_setup_key()
+        return False
+    return True
+
+
+def _auth_mode() -> str:
+    """当前进程的合成鉴权模式（flag > 三态）。"""
+    cfg = _current_config()
+    if cfg is None:
+        # 生产入口一定先 init_config（main）；这里只兜测试/异常路径，保持旧行为。
+        return "disabled"
+    return effective_auth_mode(cfg)
+
+
+def _current_config():
+    try:
+        return get_config()
+    except RuntimeError:
+        return None
+
+
+def _json_or_none(payload: Any) -> Optional[dict]:
+    return payload if isinstance(payload, dict) else None
+
+
+def _setup_submitted_key(request: Request, payload: Any = None) -> str:
+    """setup 会话凭证：统一用 `X-NS-Setup-Key` 头；body.key 作为兼容回退。"""
+    header = request.headers.get("x-ns-setup-key", "")
+    if header.strip():
+        return header.strip()
+    body = _json_or_none(payload)
+    if body is not None:
+        value = body.get("key")
+        if isinstance(value, str):
+            return value
+    return ""
+
+
+def _setup_verify_ip(request: Request, submitted: str) -> tuple[int, str]:
+    """安装密钥验证/心跳的纯逻辑（不做 HTTP 组装）。
+
+    返回 (status, detail)：
+    - key 不对 -> 401（计入 /login 同一按 IP 令牌桶，超限 429）；
+    - 会话到期 -> 410（销毁、不自动再生）；
+    - holder 为空 -> 认领；同 IP -> 续期；不同 IP -> 接管并把旧 holder 标记
+      displaced，旧 holder 下一次请求 410。
+    """
+    ip = _client_ip(request)
+    if not _setup_key_active():
+        return 410, SETUP_EXPIRED_DETAIL
+    if not submitted or not _setup.key or not _secret_equal(submitted, _setup.key):
+        # 错 key 绝不改变 holder / 绝不续期；只消耗限流桶。
+        if not _login_attempt_allowed(ip):
+            return 429, "too many failed attempts"
+        return 401, "invalid setup key"
+    if _setup.holder_ip is None:
+        _setup.holder_ip = ip
+    elif _setup.holder_ip != ip:
+        if ip in _setup.displaced:
+            return 410, SETUP_TAKEOVER_DETAIL
+        _setup.displaced.add(_setup.holder_ip)
+        _setup.holder_ip = ip
+    _setup.expires_at = _setup_now() + SETUP_KEY_TTL_S
+    return 200, ""
+
+
+def _setup_session_error(request: Request, payload: Any = None) -> Optional[tuple[int, str]]:
+    """受保护 setup 端点的会话校验：无 key/错 key 401，被接管/到期 410。"""
+    if not _setup_key_active():
+        return 410, SETUP_EXPIRED_DETAIL
+    submitted = _setup_submitted_key(request, payload)
+    if not submitted or not _setup.key or not _secret_equal(submitted, _setup.key):
+        return 401, "setup session invalid"
+    if _setup.holder_ip != _client_ip(request):
+        return 410, SETUP_TAKEOVER_DETAIL
+    return None
+
+
+def _setup_error(status: int, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail}, status_code=status)
+
+
+def _persist_config(cfg, new_config: dict) -> None:
+    """把全量配置写回 config.json（PUT /manage/config 与 /setup/commit 共用）。
+
+    先写同目录临时文件再 os.replace：写一半崩溃不会留下半个 config.json。
+    """
+    path = cfg.WORKDIR / CONFIG_FILENAME
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(new_config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ---------- LLM 连通性自检（Services 卡与 setup 向导共用） ----------
+
+LLM_TEST_TIMEOUT_S = 15.0
+LLM_TEST_PROMPT = "ping"
+
+
+def _llm_test_timeout(value: Any) -> float:
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError):
+        return LLM_TEST_TIMEOUT_S
+    return timeout if timeout > 0 else LLM_TEST_TIMEOUT_S
+
+
+def _valid_http_url(value: str) -> bool:
+    """base_url 只要求 http(s) scheme + host（loopback 是本地 ollama 的正当用例）。"""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+async def _run_llm_test(payload: dict) -> dict[str, Any]:
+    """打一次 OpenAI 风格 `POST {base_url}/chat/completions`（max_tokens=1）。
+
+    `/manage/llm-test` 与 `/setup/llm-test` 共用同一实现（"一条路径一个语义"）。
+    HTTP 恒 200：上游失败是自检结果，不是 vedal 的失败。响应与日志**绝不回显
+    api_key**（只放在请求头里，detail 只引用状态码与上游正文）。
+    """
+    base_url = str(payload.get("base_url") or "").strip()
+    model = str(payload.get("model") or "").strip()
+    api_key = str(payload.get("api_key") or "")
+    extra = payload.get("api_extra_body") or {}
+    if not base_url:
+        raise HTTPException(status_code=400, detail="base_url 不能为空")
+    if not _valid_http_url(base_url):
+        raise HTTPException(status_code=400, detail="base_url 必须是 http(s) URL")
+    if not model:
+        raise HTTPException(status_code=400, detail="model 不能为空")
+    if not isinstance(extra, dict):
+        raise HTTPException(status_code=400, detail="api_extra_body 必须是 JSON 对象")
+
+    body: dict[str, Any] = dict(extra)
+    # 固定字段放在 extra 之后：自检语义不允许被 extra_body 改成流式/多 token。
+    body.update(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": LLM_TEST_PROMPT}],
+            "max_tokens": 1,
+        }
+    )
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    timeout = _llm_test_timeout(payload.get("timeout"))
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, json=body, headers=headers)
+    except httpx.HTTPError as e:
+        return {
+            "ok": False,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "detail": f"{type(e).__name__}: {e or '无法连接'}",
+        }
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if resp.status_code != 200:
+        text = (resp.text or "").strip()[:180] or "(空响应体)"
+        return {
+            "ok": False,
+            "status": resp.status_code,
+            "detail": f"HTTP {resp.status_code}: {text}",
+            "duration_ms": duration_ms,
+        }
+    return {"ok": True, "status": resp.status_code, "duration_ms": duration_ms}
+
+
+def _tts_test_payload(region: str, key: str) -> dict[str, Any]:
+    """azure TTS 凭据自检的校验与请求构造（两个端点共用，行为不变）。"""
+    region = region.strip().lower()
+    key = key.strip()
+    if not _AZURE_REGION_RE.fullmatch(region):
+        raise HTTPException(
+            status_code=400,
+            detail="region 格式无效（示例：eastasia、southeastasia、westus2）",
+        )
+    if not key:
+        raise HTTPException(status_code=400, detail="key 不能为空")
+    ssml = (
+        '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">'
+        '<voice name="en-US-AshleyNeural">'
+        f'<prosody pitch="+25%">{TTS_TEST_TEXT}</prosody>'
+        "</voice></speak>"
+    )
+    url = f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1"
+    return {"region": region, "key": key, "ssml": ssml, "url": url}
+
+
+async def _run_tts_test(region: str, key: str) -> dict[str, Any]:
+    prepared = _tts_test_payload(region, key)
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=TTS_TEST_TIMEOUT_S) as client:
+            resp = await client.post(
+                prepared["url"],
+                content=prepared["ssml"].encode("utf-8"),
+                headers={
+                    "Ocp-Apim-Subscription-Key": prepared["key"],
+                    "Content-Type": "application/ssml+xml",
+                    "X-Microsoft-OutputFormat": "audio-16khz-32kbitrate-mono-mp3",
+                    "User-Agent": "neuro-simulator-vedal",
+                },
+            )
+    except httpx.HTTPError as e:
+        return {
+            "ok": False,
+            "detail": f"{type(e).__name__}: {e or '无法连接（region 名可能不存在）'}",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if resp.status_code != 200:
+        return {
+            "ok": False,
+            "status": resp.status_code,
+            "detail": f"HTTP {resp.status_code}: {(resp.text or '').strip()[:180] or '(空响应体)'}",
+            "duration_ms": duration_ms,
+        }
+    return {
+        "ok": True,
+        "duration_ms": duration_ms,
+        "bytes": len(resp.content),
+        "mime": "audio/mpeg",
+        "audio": base64.b64encode(resp.content).decode(),
+    }
 
 # 匿名可访问的 GET 路径。末尾 `*` = 路径前缀，其余 = 精确路径。
 # **白名单纪律**：新增公开 GET 必须在这里显式加一行并写明消费方，同时在
@@ -286,6 +610,7 @@ PUBLIC_GET_PATHS: tuple[str, ...] = (
     # —— 匿名状态针眼 ——
     "/public/modules_status",  # 只暴露模块名 -> bool；见该端点注释
     "/public/stream_view",  # 观看页字段投影（live/标题/观众数…）；替代全量 /stream/status 公开
+    "/public/setup_state",  # 消费方 = dashboard 启动判定：{initialized, key: active|expired}，永不回显 key 值
     # —— client 观看页（公网观众 + OBS 直载） ——
     "/manage/stream/view/*",  # 观看页 HTML 及其相对资源
     "/manage/stream/queue/messages",  # 观看页聊天增量补齐（弹幕内容=广播数据本身，与 /ui/events snapshot.chat 同源同性质）
@@ -320,19 +645,14 @@ def _local_iso() -> str:
 
 
 def _configured_auth_key() -> str:
-    """当前启用的 auth_key；未配置 / 配置未初始化 / 类型不对都视为关闭。"""
+    """当前生效的 auth_key（`--auth-key` 覆盖 config）；未启用返回 ""。"""
+    cfg = _current_config()
+    if cfg is None:
+        return ""
     try:
-        cfg = get_config()
-    except RuntimeError:
+        return effective_auth_key(cfg)
+    except (TypeError, ValueError):
         return ""
-    data = getattr(cfg, "data", None)
-    if not isinstance(data, dict):
-        return ""
-    ns = data.get("vedal")
-    if not isinstance(ns, dict):
-        return ""
-    value = ns.get("auth_key")
-    return value if isinstance(value, str) else ""
 
 
 def _is_public_path(method: str, path: str) -> bool:
@@ -523,21 +843,43 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         print(f"[vedal] ready: dashboard_dir={_dashboard_dir()} modules={_module_names()}", flush=True)
+        # 仅 INIT 模式生成一次性安装密钥；disabled/enabled（含 --skip-init-gate /
+        # --auth-key 的合成态）不生成、不打印。进程重启 = 新一轮安装。
+        if _auth_mode() == AUTH_MODE_UNINITIALIZED:
+            _generate_setup_key()
         yield
 
     app = FastAPI(title="vedal", lifespan=lifespan)
 
     # ---------- 单 key 认证中间件（路由之前；静态托管也在保护范围内） ----------
     #
-    # 默认全保护，公开路径由 `_is_public_path` 的显式清单决定。key 为空 = 整条
-    # 中间件短路成 `call_next`，与未引入鉴权时的行为逐字一致。
+    # 默认全保护，公开路径由 `_is_public_path` 的显式清单决定。已初始化且 key 为空 =
+    # 整条中间件短路成 `call_next`，与未引入鉴权时的行为逐字一致。
+    #
+    # INIT 模式（键缺失）是独立分支：不存在可比对的 key，管理面（含 /login）一律
+    # 401；只有 `/setup/*`（路由自校验）、`/public/setup_state` 与静态/画面白名单
+    # 放行。`/setup/*` 在**所有模式**下都放行到路由层——非 INIT 时路由自己返回 410，
+    # 避免在受保护端点上复制第二套鉴权分支。
+    #
     # 已建立的 SSE 连接**不在每个事件上重新校验**：key 轮换后旧连接可继续，
     # 直到客户端重新建连（文档已写明这一延迟）。
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
+        path = request.url.path
+        mode = _auth_mode()
+        if mode == AUTH_MODE_UNINITIALIZED:
+            if path == "/public/setup_state" or path == "/setup" or path.startswith("/setup/"):
+                return await call_next(request)
+            # /login 也在 401 之列：此时没有管理 key 可比。
+            if path != "/login" and _is_public_path(request.method, path):
+                return await call_next(request)
+            return _unauthorized()
+        # 已初始化：/setup/* 仍放行到路由（它们自己 410，见上）。
+        if _current_config() is not None and (path == "/setup" or path.startswith("/setup/")):
+            return await call_next(request)
         key = _configured_auth_key()
-        if not key or _is_public_path(request.method, request.url.path):
+        if not key or _is_public_path(request.method, path):
             return await call_next(request)
         if _credential_ok(request, key):
             return await call_next(request)
@@ -652,6 +994,124 @@ def create_app() -> FastAPI:
             },
         }
 
+    # ---------- 首次运行初始化（setup wizard） ----------
+    #
+    # 中间件对所有模式下的 `/setup/*` 放行，鉴权由这里自校验（“一条路径一个语义”）：
+    # INIT 模式外统一 410；INIT 内先校验安装密钥会话。安装密钥只存在内存，
+    # setup_state 只报告 active/expired，**永不回显 key 值**。
+
+    @app.get("/public/setup_state")
+    async def public_setup_state():
+        """dashboard 启动判定针眼（匿名）：`{initialized, key}`。
+
+        - 已初始化（disabled / enabled / --skip-init-gate 合成态）→ `{initialized: true}`；
+        - INIT 模式 → `{initialized: false, key: "active"|"expired"}`；
+        - 永不返回安装密钥本身，也不返回持有者/到期时刻。
+        """
+        if _auth_mode() != AUTH_MODE_UNINITIALIZED:
+            return {"initialized": True}
+        return {
+            "initialized": False,
+            "key": "active" if _setup_key_active() else "expired",
+        }
+
+    @app.post("/setup/verify")
+    async def setup_verify(request: Request):
+        """安装密钥验证与心跳（同端点，前端每 ~30s 发一次）。
+
+        key 正确：首次认领 / 同 IP 续期 / 不同 IP 接管（旧 holder 下一拍 410）。
+        key 错误：401，计入与 /login 同一个按 IP 令牌桶；不改 holder、不续期。
+        会话到期：410 并销毁（不自动再生，恢复 = 重启 vedal 或 --skip-init-gate）。
+        """
+        if _auth_mode() != AUTH_MODE_UNINITIALIZED:
+            return _setup_error(410, SETUP_GONE_DETAIL)
+        try:
+            payload = await request.json()
+        except ValueError:
+            payload = None
+        status, detail = _setup_verify_ip(
+            request, _setup_submitted_key(request, payload)
+        )
+        if status != 200:
+            return _setup_error(status, detail)
+        return {"status": "ok"}
+
+    @app.get("/setup/config")
+    async def setup_config(request: Request):
+        """设置向导读取全量配置：payload 与 GET /manage/config 完全一致。
+
+        只对安装密钥当前持有者的 IP 开放；api_key 明文回显沿用 Services 卡先例
+        （操作员就是控制台持有者）。
+        """
+        if _auth_mode() != AUTH_MODE_UNINITIALIZED:
+            return _setup_error(410, SETUP_GONE_DETAIL)
+        error = _setup_session_error(request)
+        if error is not None:
+            return _setup_error(*error)
+        cfg = get_config()
+        return {"config": cfg.data, "usage": service_usage(cfg.data)}
+
+    @app.post("/setup/tts-test")
+    async def setup_tts_test(request: Request):
+        """向导内的 TTS 试听：会话校验后转调 /manage/tts/test 的同一实现。"""
+        if _auth_mode() != AUTH_MODE_UNINITIALIZED:
+            return _setup_error(410, SETUP_GONE_DETAIL)
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="body 必须是 JSON 对象")
+        error = _setup_session_error(request, payload)
+        if error is not None:
+            return _setup_error(*error)
+        return await _run_tts_test(
+            str(payload.get("region") or ""), str(payload.get("key") or "")
+        )
+
+    @app.post("/setup/llm-test")
+    async def setup_llm_test(request: Request):
+        """向导内的 LLM 连通性测试：会话校验后转调 /manage/llm-test 的同一实现。"""
+        if _auth_mode() != AUTH_MODE_UNINITIALIZED:
+            return _setup_error(410, SETUP_GONE_DETAIL)
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="body 必须是 JSON 对象")
+        error = _setup_session_error(request, payload)
+        if error is not None:
+            return _setup_error(*error)
+        return await _run_llm_test(payload)
+
+    @app.post("/setup/commit")
+    async def setup_commit(request: Request):
+        """一次性提交向导配置：校验 -> 原子写盘 -> 销毁安装密钥 -> vedal reload。
+
+        - 校验失败 400，磁盘不动；
+        - 成功后安装密钥立即销毁，所有 `/setup/*` 转 410；
+        - 不向模块扇出 reload：此时模块本来就没在跑（INIT 模式下 module_run 是 409）。
+        """
+        cfg = get_config()
+        if _auth_mode() != AUTH_MODE_UNINITIALIZED:
+            return _setup_error(410, SETUP_GONE_DETAIL)
+        try:
+            payload = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="body 必须是 JSON 对象")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="body 必须是 JSON 对象")
+        error = _setup_session_error(request, payload)
+        if error is not None:
+            return _setup_error(*error)
+        new_config = payload.get("config")
+        if not isinstance(new_config, dict):
+            raise HTTPException(status_code=400, detail='body 必须是 {"config": {...}}')
+        try:
+            validate_config(new_config)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        _persist_config(cfg, new_config)
+        _destroy_setup_key()
+        cfg.reload()
+        print(f"[vedal] setup completed; config written to {cfg.WORKDIR / CONFIG_FILENAME}", flush=True)
+        return {"status": "ok"}
+
     # ---------- /manage/state：各模块状态机投影的全景聚合 ----------
     # 必须注册在通用代理 /manage/{module}/{path} 之前；根路径 `/state` 属于 dashboard
     # 的 State 页（spa 回退），API 挤在根上会把那个页面遮蔽掉（2026-10-24 实机踩过）。
@@ -730,11 +1190,7 @@ def create_app() -> FastAPI:
             if old_schemas.get(name) != new_config.get(name)
         ]
         if changed:
-            path = cfg.WORKDIR / CONFIG_FILENAME
-            path.write_text(
-                json.dumps(new_config, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            _persist_config(cfg, new_config)
             # 文件已是新真源：无条件刷新 vedal 自身内存配置（此前仅改模块 schema 时
             # vedal 不刷新，导致代理 module_url 打旧地址、GET /manage/config 返回旧内容）
             cfg.reload()
@@ -788,56 +1244,24 @@ def create_app() -> FastAPI:
         含 `.`/`/`/`@` 的值可以劫持目标主机，正则白名单是唯一正确挡法。
         """
         payload = await request.json()
-        region = str(payload.get("region") or "").strip().lower()
-        key = str(payload.get("key") or "").strip()
-        if not _AZURE_REGION_RE.fullmatch(region):
-            raise HTTPException(
-                status_code=400,
-                detail="region 格式无效（示例：eastasia、southeastasia、westus2）",
-            )
-        if not key:
-            raise HTTPException(status_code=400, detail="key 不能为空")
-        ssml = (
-            '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">'
-            '<voice name="en-US-AshleyNeural">'
-            f'<prosody pitch="+25%">{TTS_TEST_TEXT}</prosody>'
-            "</voice></speak>"
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="body 必须是 JSON 对象")
+        return await _run_tts_test(
+            str(payload.get("region") or ""), str(payload.get("key") or "")
         )
-        url = f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1"
-        started = time.monotonic()
-        try:
-            async with httpx.AsyncClient(timeout=TTS_TEST_TIMEOUT_S) as client:
-                resp = await client.post(
-                    url,
-                    content=ssml.encode("utf-8"),
-                    headers={
-                        "Ocp-Apim-Subscription-Key": key,
-                        "Content-Type": "application/ssml+xml",
-                        "X-Microsoft-OutputFormat": "audio-16khz-32kbitrate-mono-mp3",
-                        "User-Agent": "neuro-simulator-vedal",
-                    },
-                )
-        except httpx.HTTPError as e:
-            return {
-                "ok": False,
-                "detail": f"{type(e).__name__}: {e or '无法连接（region 名可能不存在）'}",
-                "duration_ms": int((time.monotonic() - started) * 1000),
-            }
-        duration_ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code != 200:
-            return {
-                "ok": False,
-                "status": resp.status_code,
-                "detail": f"HTTP {resp.status_code}: {(resp.text or '').strip()[:180] or '(空响应体)'}",
-                "duration_ms": duration_ms,
-            }
-        return {
-            "ok": True,
-            "duration_ms": duration_ms,
-            "bytes": len(resp.content),
-            "mime": "audio/mpeg",
-            "audio": base64.b64encode(resp.content).decode(),
-        }
+
+    @app.post("/manage/llm-test")
+    async def manage_llm_test(request: Request):
+        """用传入的表单值打一次 OpenAI 风格请求，验证 LLM 连通性（不读写配置）。
+
+        与 setup 向导共用 `_run_llm_test`；base_url 允许 loopback（本地 ollama
+        是正当用例——这是操作员专属面，不是不经意的后台抓取）。响应/日志不回显
+        api_key；HTTP 恒 200（自检失败不是 vedal 的失败）。
+        """
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="body 必须是 JSON 对象")
+        return await _run_llm_test(payload)
 
     # ---------- /manage：模块生命周期 + 状态 ----------
     # 注意：必须注册在通用代理 /manage/{module}/{path:path} 之前
@@ -864,6 +1288,11 @@ def create_app() -> FastAPI:
         """以子进程方式启动模块（入口约定 neuro_simulator.<module>.main）。"""
         if module_name == "vedal":
             raise HTTPException(status_code=400, detail="vedal 是管理进程本身，请用其独立入口启动")
+        if init_gate_blocks(get_config()):
+            raise HTTPException(
+                status_code=409,
+                detail="vedal 尚未初始化：请先在设置向导（/setup）完成配置，或用 --skip-init-gate 启动 vedal 旁路",
+            )
         if module_name == SERVER_SCHEMA or module_name not in get_config().data:
             raise HTTPException(status_code=404, detail=f"unknown module: {module_name}")
         if not _module_entry_available(module_name):

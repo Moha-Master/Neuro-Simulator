@@ -127,7 +127,8 @@ class TestVedalRoutes(unittest.TestCase):
                 vedal_server,
                 "get_config",
                 lambda: SimpleNamespace(
-                    WORKDIR=workdir, data={"server": {}, "vedal": {}, "stream": {}}
+                    WORKDIR=workdir,
+                    data={"server": {}, "vedal": {"auth_key": ""}, "stream": {}},
                 ),
             ):
                 body = TestClient(self.app).get("/manage/logs/stream").json()

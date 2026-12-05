@@ -23,6 +23,13 @@ config.json 结构（按模块分 schema + 全局服务注册表）：
   sweep_dangling_refs() 实现"删除服务时自动清空引用它的地方"
 
 监听地址 host/port 仅认配置文件（无 CLI 覆盖）；运行期修改需重启进程。
+例外：`--auth-key` / `--skip-init-gate` 是启动门/首次运行流程的护栏 flag，
+由各入口在 main() 解析后写入模块级运行时状态（见 `effective_auth_mode`）。
+
+vedal 鉴权三态（判据 = config `vedal.auth_key` 键**是否存在**，不是值是否为空）：
+- 键缺失            -> uninitialized（未初始化：只跑 vedal，管理面对所有人锁，进 setup 向导）
+- 键存在且为 ""     -> disabled（已初始化、显式关闭鉴权；与旧版"空=不拦"逐字一致）
+- 键存在且非空      -> enabled（已初始化、鉴权开启）
 """
 
 import json
@@ -56,6 +63,14 @@ REF_FIELDS: List[Tuple[str, str, str]] = [
 TTS_BUILTIN_IDS = ("null",)  # 保留字：内置虚拟 TTS（""=关闭 另行处理）
 
 TTS_TYPES = ("azure_tts",)
+
+# vedal 鉴权三态（见模块 docstring）。判据是 auth_key 键是否存在。
+AUTH_MODE_UNINITIALIZED = "uninitialized"
+AUTH_MODE_DISABLED = "disabled"
+AUTH_MODE_ENABLED = "enabled"
+
+# 哨兵：区分"键缺失"与"键存在且为空串"（get("auth_key", "") 会把两者混为一谈）。
+_AUTH_KEY_MISSING = object()
 
 
 @dataclass(frozen=True)
@@ -198,6 +213,101 @@ def sweep_dangling_refs(data: Dict[str, Any]) -> List[str]:
     return cleared
 
 
+# ---------- vedal 鉴权三态 + 启动 flag（机制；策略在各模块） ----------
+#
+# 运行时 flag 由各入口 main() 解析后设置一次，是**进程级**状态。它们刻意覆盖
+# config 判定，因为 key 可以热生效（改了立刻按新 key 校验），而监听地址不能热改
+# ——这正是"CLI 不覆盖 host/port"先例的有意例外。
+_runtime_auth_key: Optional[str] = None
+_runtime_skip_init_gate = False
+
+
+def set_runtime_auth_key(key: Optional[str]) -> None:
+    """vedal `--auth-key`：非空时鉴权视为 enabled，且优先于 config 中的值。"""
+    global _runtime_auth_key
+    _runtime_auth_key = key or None
+
+
+def set_runtime_skip_init_gate(skip: bool = True) -> None:
+    """三个入口的 `--skip-init-gate`：本进程把"未初始化"视为已过闸。"""
+    global _runtime_skip_init_gate
+    _runtime_skip_init_gate = bool(skip)
+
+
+def runtime_auth_key() -> Optional[str]:
+    return _runtime_auth_key
+
+
+def runtime_skip_init_gate() -> bool:
+    return _runtime_skip_init_gate
+
+
+def reset_runtime_flags() -> None:
+    """清空运行时 flag（测试用；生产每个进程只解析一次 argv）。"""
+    global _runtime_auth_key, _runtime_skip_init_gate
+    _runtime_auth_key = None
+    _runtime_skip_init_gate = False
+
+
+def _config_data(cfg_or_data: Any) -> Dict[str, Any]:
+    """接受 Config 实例或裸 dict（测试方便）。"""
+    data = getattr(cfg_or_data, "data", cfg_or_data)
+    return data if isinstance(data, dict) else {}
+
+
+def _raw_auth_key(data: Dict[str, Any]) -> Any:
+    ns = data.get("vedal")
+    if not isinstance(ns, dict) or "auth_key" not in ns:
+        return _AUTH_KEY_MISSING
+    return ns["auth_key"]
+
+
+def vedal_auth_mode(cfg_or_data: Any) -> str:
+    """纯 config 判定的三态：uninitialized / disabled / enabled。
+
+    键缺失 -> uninitialized；键存在且 "" -> disabled；键存在且非空 -> enabled。
+    非字符串值（validate_config 本应拒绝）按未初始化处理（fail closed）。
+    """
+    value = _raw_auth_key(_config_data(cfg_or_data))
+    if value is _AUTH_KEY_MISSING or not isinstance(value, str):
+        return AUTH_MODE_UNINITIALIZED
+    return AUTH_MODE_ENABLED if value else AUTH_MODE_DISABLED
+
+
+def effective_auth_mode(cfg_or_data: Any) -> str:
+    """叠加运行时 flag 的合成判定（中间件 / lifespan / 启动门共用）。
+
+    - `--auth-key K` 优先：直接视为 enabled；
+    - 未初始化 + `--skip-init-gate`：视为 disabled（不生成安装密钥、不拦模块）；
+    - 其余沿用 config 三态。
+    """
+    if _runtime_auth_key:
+        return AUTH_MODE_ENABLED
+    mode = vedal_auth_mode(cfg_or_data)
+    if mode == AUTH_MODE_UNINITIALIZED and _runtime_skip_init_gate:
+        return AUTH_MODE_DISABLED
+    return mode
+
+
+def effective_auth_key(cfg_or_data: Any) -> str:
+    """当前生效的 auth_key：flag 覆盖 config；非 enabled 一律返回 ""。"""
+    if _runtime_auth_key:
+        return _runtime_auth_key
+    if vedal_auth_mode(cfg_or_data) != AUTH_MODE_ENABLED:
+        return ""
+    value = _raw_auth_key(_config_data(cfg_or_data))
+    return value if isinstance(value, str) else ""
+
+
+def init_gate_blocks(cfg_or_data: Any) -> bool:
+    """启动门判定：本进程是否应因"未初始化且没传 --skip-init-gate"拒绝启动。
+
+    这是**引导护栏，不是安全边界**：它只阻止 `neuro` / `stream` 在管理员完成
+    设置向导前跑起来，不能替代 vedal 的鉴权。
+    """
+    return effective_auth_mode(cfg_or_data) == AUTH_MODE_UNINITIALIZED
+
+
 # ---------- 校验（不落地；vedal 保存配置时使用） ----------
 
 
@@ -249,8 +359,9 @@ def validate_config(data: Dict[str, Any]) -> None:
             if f in chess:
                 _as_int(chess, f, 0)
 
-    # 单 key 认证：auth_key 是不透明字符串，空串 = 关闭鉴权。没有格式要求
-    # （用户可以贴任意口令），只校验类型，未知键仍按既有纪律不枚举。
+    # 单 key 认证：auth_key 是不透明字符串，**缺失合法**（= 未初始化，走 setup 向导），
+    # "" = 已初始化且显式关闭鉴权，非空 = 启用。没有格式要求（用户可以贴任意口令），
+    # 只校验类型，未知键仍按既有纪律不枚举。
     vedal = data.get("vedal")
     if isinstance(vedal, dict) and "auth_key" in vedal:
         if not isinstance(vedal["auth_key"], str):

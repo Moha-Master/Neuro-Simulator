@@ -33,6 +33,7 @@ EXPECTED_PUBLIC_GET_PATHS = {
     "/ui/*",
     "/public/modules_status",
     "/public/stream_view",
+    "/public/setup_state",
     "/manage/stream/view/*",
     "/manage/stream/queue/messages",
     "/manage/stream/ui/events",
@@ -49,18 +50,24 @@ EXPECTED_PUBLIC_GET_PATHS = {
 
 
 class _FakeConfig:
-    """最小 Config 替身：中间件只读 data，模块地址只读 module()。"""
+    """最小 Config 替身：中间件只读 data，模块地址只读 module()。
 
-    def __init__(self, auth_key: str = "") -> None:
+    `include_auth_key=False` 模拟新部署（键缺失 = 未初始化）；
+    默认 `auth_key=""` 是"已初始化、显式关闭鉴权"（旧行为）。
+    """
+
+    def __init__(self, auth_key: str = "", *, include_auth_key: bool = True) -> None:
         self.WORKDIR = Path(tempfile.gettempdir())
+        vedal = {
+            "host": "127.0.0.1",
+            "port": 8100,
+            "external_url": "",
+        }
+        if include_auth_key:
+            vedal["auth_key"] = auth_key
         self.data = {
             "server": {"llm_services": {}, "tts_services": {}},
-            "vedal": {
-                "host": "127.0.0.1",
-                "port": 8100,
-                "external_url": "",
-                "auth_key": auth_key,
-            },
+            "vedal": vedal,
             "neuro_sama": {"host": "127.0.0.1", "port": 8000, "external_url": ""},
             "stream": {"host": "127.0.0.1", "port": 8200, "external_url": ""},
         }
@@ -319,6 +326,13 @@ class TestAuthContracts(unittest.TestCase):
             ("POST", "/logout"),
             ("GET", "/public/modules_status"),
             ("GET", "/public/stream_view"),
+            ("GET", "/public/setup_state"),
+            ("POST", "/setup/verify"),
+            ("GET", "/setup/config"),
+            ("POST", "/setup/tts-test"),
+            ("POST", "/setup/llm-test"),
+            ("POST", "/setup/commit"),
+            ("POST", "/manage/llm-test"),
         ):
             self.assertRegex(
                 doc,
@@ -343,6 +357,13 @@ class TestAuthContracts(unittest.TestCase):
             ("POST", "/logout"),
             ("GET", "/public/modules_status"),
             ("GET", "/public/stream_view"),
+            ("GET", "/public/setup_state"),
+            ("POST", "/setup/verify"),
+            ("GET", "/setup/config"),
+            ("POST", "/setup/tts-test"),
+            ("POST", "/setup/llm-test"),
+            ("POST", "/setup/commit"),
+            ("POST", "/manage/llm-test"),
         ):
             self.assertIn((method, path), registered)
 

@@ -28,6 +28,7 @@ declare module 'vue-router/auto-routes' {
     '/neuro-sama-persona': RouteRecordInfo<'/neuro-sama-persona', '/neuro-sama-persona', Record<never, never>, Record<never, never>>,
     '/neuro-tools': RouteRecordInfo<'/neuro-tools', '/neuro-tools', Record<never, never>, Record<never, never>>,
     '/neuro-view': RouteRecordInfo<'/neuro-view', '/neuro-view', Record<never, never>, Record<never, never>>,
+    '/setup': RouteRecordInfo<'/setup', '/setup', Record<never, never>, Record<never, never>>,
     '/state': RouteRecordInfo<'/state', '/state', Record<never, never>, Record<never, never>>,
     '/stream': RouteRecordInfo<'/stream', '/stream', Record<never, never>, Record<never, never>>,
     '/stream-chatbot': RouteRecordInfo<'/stream-chatbot', '/stream-chatbot', Record<never, never>, Record<never, never>>,
@@ -84,6 +85,10 @@ declare module 'vue-router/auto-routes' {
     }
     'src/pages/neuro-view.vue': {
       routes: '/neuro-view'
+      views: never
+    }
+    'src/pages/setup.vue': {
+      routes: '/setup'
       views: never
     }
     'src/pages/state.vue': {

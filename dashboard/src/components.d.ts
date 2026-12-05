@@ -17,6 +17,7 @@ declare module 'vue' {
     ChatSidebar: typeof import('./components/chat/ChatSidebar.vue')['default']
     CoreMemoryList: typeof import('./components/persona/CoreMemoryList.vue')['default']
     ElementFormFields: typeof import('./components/studio/ElementFormFields.vue')['default']
+    LlmServiceForm: typeof import('./components/setup/LlmServiceForm.vue')['default']
     LogViewer: typeof import('./components/logs/LogViewer.vue')['default']
     ModuleOffline: typeof import('./components/ModuleOffline.vue')['default']
     ModuleStateChips: typeof import('./components/state/ModuleStateChips.vue')['default']
@@ -31,5 +32,6 @@ declare module 'vue' {
     TagInput: typeof import('./components/tags/TagInput.vue')['default']
     ThinkingBlock: typeof import('./components/chat/ThinkingBlock.vue')['default']
     ToolCallBlock: typeof import('./components/chat/ToolCallBlock.vue')['default']
+    TtsServiceForm: typeof import('./components/setup/TtsServiceForm.vue')['default']
   }
 }

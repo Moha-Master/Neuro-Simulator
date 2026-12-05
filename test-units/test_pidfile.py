@@ -115,6 +115,9 @@ class TestRealProcessPidCleanup(unittest.TestCase):
             config_path = workdir / "config.json"
             config = json.loads(config_path.read_text(encoding="utf-8"))
             config.setdefault(self.MODULE, {})
+            # 模板已删除 auth_key（新部署进 setup 向导）；本用例测的是生命周期，
+            # 用显式 "" 保持"已初始化、关闭鉴权"的旧行为（/health 匿名 200）。
+            config[self.MODULE]["auth_key"] = ""
             config[self.MODULE]["host"] = "127.0.0.1"
             config[self.MODULE]["port"] = _free_port()
             config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -441,7 +441,7 @@ class TestVedalEndpoints(unittest.TestCase, _AttachedMixin):
             "get_config",
             lambda: SimpleNamespace(
                 WORKDIR=self.workdir,
-                data={"server": {}, "vedal": {}, "stream": {}, "neuro_sama": {}},
+                data={"server": {}, "vedal": {"auth_key": ""}, "stream": {}, "neuro_sama": {}},
             ),
         )
         patcher.start()

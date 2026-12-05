@@ -281,18 +281,26 @@
                         <v-col cols="12" sm="8">
                           <v-text-field
                             v-model="cfg.vedal.auth_key"
-                            label="Auth key（空 = 关闭鉴权）"
+                            label="Auth key（缺失 = 未初始化 / 空 = 关闭 / 非空 = 启用）"
                             :type="showAuthKey ? 'text' : 'password'"
                             :append-icon="showAuthKey ? 'mdi-eye-off' : 'mdi-eye'"
                             @click:append="showAuthKey = !showAuthKey"
                             variant="outlined"
                             density="compact"
-                            hint="空 = 关闭鉴权；保存即生效；轮换后旧 key 与旧会话立即失效（在线 SSE 除外）"
+                            hint="三态：键缺失 = 未初始化（进入设置向导，管理面全锁）；空串 = 已初始化且显式关闭鉴权；非空 = 启用。保存即生效；轮换后旧 key 与旧会话立即失效（在线 SSE 除外）。"
                             persistent-hint
                           />
                         </v-col>
-                        <v-col cols="12" sm="4" class="d-flex align-start">
+                        <v-col cols="12" sm="4" class="d-flex align-start flex-column ga-2">
                           <v-btn variant="tonal" prepend-icon="mdi-key-plus" @click="genAuthKey">生成</v-btn>
+                          <v-btn
+                            variant="text"
+                            color="error"
+                            prepend-icon="mdi-lock-reset"
+                            @click="resetDialog = true"
+                          >
+                            清除密钥并重新进入初始化
+                          </v-btn>
                         </v-col>
                       </v-row>
                       <div class="text-caption text-medium-emphasis mt-2">
@@ -426,6 +434,28 @@
           </v-row>
         </v-card-text>
         <v-card-actions>
+          <template v-if="svcKind === 'llm'">
+            <v-btn
+              variant="tonal"
+              prepend-icon="mdi-lan-connect"
+              :loading="llmTesting"
+              :disabled="!svcDraft.api_base_url?.trim() || !svcDraft.api_model_name?.trim()"
+              title="用当前表单值打一次 OpenAI 风格请求（不保存、不写配置）"
+              @click="testLlm"
+            >
+              测试
+            </v-btn>
+            <span
+              v-if="llmTestResult"
+              class="text-caption"
+              :class="llmTestResult.ok ? 'text-success' : 'text-error'"
+              :title="llmTestResult.detail || ''"
+            >
+              {{ llmTestResult.ok
+                ? `连接成功（${llmTestResult.duration_ms} ms）`
+                : (llmTestResult.detail || '失败').slice(0, 80) }}
+            </span>
+          </template>
           <template v-if="svcKind === 'tts'">
             <v-btn
               variant="tonal"
@@ -474,6 +504,30 @@
           <v-spacer />
           <v-btn variant="text" @click="delDialog = false">取消</v-btn>
           <v-btn color="error" variant="flat" @click="doDeleteService">删除</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- ============ 清除密钥并重新进入初始化 ============ -->
+    <v-dialog v-model="resetDialog" max-width="540">
+      <v-card title="清除密钥并重新进入初始化？">
+        <v-card-text>
+          <v-alert type="warning" variant="tonal" density="compact" class="mb-3">
+            保存后 <code>vedal.auth_key</code> 键会被<strong>删除</strong>（不是设空串），本面板立即变为
+            设置向导，管理面对所有人（含匿名）锁定；<strong>模块重启将被拒绝</strong>，
+            直到完成向导或用 <code>--skip-init-gate</code> 启动 vedal 旁路。恢复只能通过
+            重新完成设置向导。
+          </v-alert>
+          <div class="text-body-2">
+            如果你只是想关闭鉴权，请把 Auth key 清空后保存（保留键、值为空串）。
+          </div>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" :disabled="resetting" @click="resetDialog = false">取消</v-btn>
+          <v-btn color="error" variant="flat" :loading="resetting" @click="clearAuthKeyAndRestartSetup">
+            确认清除
+          </v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -543,6 +597,27 @@ function genAuthKey(): void {
   cfg.value.vedal.auth_key = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
 
+/** 清除 auth_key 键（不是设空串）并保存：保存后 vedal 进入 INIT，面板变向导。 */
+const resetDialog = ref(false)
+const resetting = ref(false)
+const clearAuthKeyAndRestartSetup = async () => {
+  if (!cfg.value) return
+  resetting.value = true
+  try {
+    delete cfg.value.vedal.auth_key
+    await api<SaveResult>('/manage/config', {
+      method: 'PUT',
+      body: JSON.stringify({ config: cfg.value }),
+    })
+    // PUT 成功后 vedal 已切换到 INIT 模式；回首页让 App 的启动判定跳 /setup。
+    window.location.href = '/'
+  } catch (e) {
+    msg.value = '清除密钥失败: ' + errText(e)
+    msgType.value = 'error'
+    resetting.value = false
+  }
+}
+
 const svcDialog = ref(false)
 const svcKind = ref<ServiceKind>('llm')
 const svcEditing = ref<string | null>(null)
@@ -580,6 +655,50 @@ const onRegionSelect = (v: unknown) => {
 
 const svcTesting = ref(false)
 const svcTestResult = ref<{ ok: boolean; detail?: string; duration_ms?: number } | null>(null)
+
+/** LLM 连通性自检（与向导共用 /manage/llm-test；结果就地显示，不保存）。 */
+const llmTesting = ref(false)
+const llmTestResult = ref<{ ok: boolean; detail?: string; duration_ms?: number } | null>(null)
+
+const testLlm = async () => {
+  const d = svcDraft.value
+  if (!d) return
+  let extra: Record<string, unknown> = {}
+  if (d.extraRaw && d.extraRaw.trim()) {
+    try {
+      const parsed = JSON.parse(d.extraRaw)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new Error('必须是 JSON 对象')
+      }
+      extra = parsed
+    } catch {
+      llmTestResult.value = { ok: false, detail: 'Extra body 不是合法 JSON 对象' }
+      return
+    }
+  }
+  llmTesting.value = true
+  llmTestResult.value = null
+  try {
+    const res = await api<{ ok: boolean; detail?: string; duration_ms?: number }>(
+      '/manage/llm-test',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          base_url: d.api_base_url,
+          api_key: d.api_key,
+          model: d.api_model_name,
+          api_extra_body: extra,
+          timeout: d.timeout,
+        }),
+      },
+    )
+    llmTestResult.value = res
+  } catch (err) {
+    llmTestResult.value = { ok: false, detail: errText(err) }
+  } finally {
+    llmTesting.value = false
+  }
+}
 
 /** 用表单当前值（未保存也行）打 vedal 自检端点，成功则直接试听。 */
 const testTts = async () => {
@@ -828,6 +947,7 @@ const openServiceDialog = (kind: ServiceKind, id: string | null) => {
   svcEditing.value = id
   svcIdAuto.value = id === null
   svcTestResult.value = null
+  llmTestResult.value = null
   const e = id ? (kind === 'llm' ? cfg.value!.server.llm_services[id] : cfg.value!.server.tts_services[id]) : {}
   // 编辑已有条目时 region 不在常用列表 → 自动进自定义模式显示真实值
   regionCustom.value = Boolean(

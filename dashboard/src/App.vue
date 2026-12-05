@@ -1,7 +1,7 @@
 <template>
   <v-app>
     <!-- Navigation Drawer -->
-    <v-navigation-drawer v-model="drawer" temporary>
+    <v-navigation-drawer v-if="!isSetupRoute" v-model="drawer" temporary>
       <v-list nav>
         <v-list-item to="/" :active="$route.path === '/'">
           <template #prepend>
@@ -127,7 +127,7 @@
     </v-navigation-drawer>
 
     <!-- App Bar -->
-    <v-app-bar>
+    <v-app-bar v-if="!isSetupRoute">
       <v-app-bar-nav-icon @click="drawer = !drawer"></v-app-bar-nav-icon>
       <v-app-bar-title>Vedal Studio Dashboard</v-app-bar-title>
 
@@ -153,7 +153,7 @@
 
     <!-- 单 key 认证：任一受保护 API 返回 401 → 此 Vedal 已启用 auth_key。
          登录成功后只写会话 cookie（key 不落 localStorage），随后整页重载。 -->
-    <v-dialog :model-value="connectionStore.authRequired" persistent max-width="440">
+    <v-dialog :model-value="connectionStore.authRequired && !isSetupRoute" persistent max-width="440">
       <v-card title="此 Vedal 已启用鉴权">
         <v-card-text>
           <p class="text-body-2 mb-4">
@@ -196,13 +196,17 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, onMounted, watch, computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, useConnectionStore } from '@/stores/connection'
 
 const drawer = ref(false)
 const route = useRoute()
+const router = useRouter()
 const connectionStore = useConnectionStore()
+
+/** /setup 是全屏向导：不渲染侧栏/顶栏，也不弹登录遮罩。 */
+const isSetupRoute = computed(() => route.path === '/setup')
 
 // ---------- 单 key 认证登录遮罩 ----------
 const loginKey = ref('')
@@ -223,11 +227,37 @@ async function submitLogin() {
   }
 }
 
-// Check vedal health on app initialization (dashboard only talks to vedal)
-onMounted(() => {
-  console.log('App mounted, checking vedal health...')
+// 启动顺序：先匿名探测 /public/setup_state。
+// - 未初始化 → 直接进 /setup，且不触发健康检查（INIT 模式 /health 恒 401，
+//   否则登录遮罩会抢在向导之前）；
+// - 已初始化 → 维持原有逻辑（健康检查 + 401 遮罩）；
+// - 探测网络失败 → 按已初始化处理。
+async function boot() {
+  const state = await connectionStore.fetchSetupState()
+  if (state === 'needed') {
+    connectionStore.inSetup = true
+    if (route.path !== '/setup') await router.replace('/setup')
+    return
+  }
+  if (route.path === '/setup') await router.replace('/')
   connectionStore.checkHealth()
+}
+
+onMounted(() => {
+  console.log('App mounted, checking setup state / vedal health...')
+  boot()
 })
+
+// setup 路由期间抑制登录遮罩与健康轮询；已初始化后访问 /setup 重定向回首页。
+watch(
+  () => route.path,
+  (p) => {
+    connectionStore.inSetup = p === '/setup'
+    if (p === '/setup' && connectionStore.setupChecked && !connectionStore.setupNeeded) {
+      router.replace('/')
+    }
+  },
+)
 
 // Neuro Sama 侧边栏分组：进入其路由时自动展开（仍可手动收起）
 const neuroOpen = ref(
